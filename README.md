@@ -41,11 +41,10 @@ Este projeto já inclui o fluxo automático `.github/workflows/build-apk.yml`:
 
 ## Como Compilar Localmente após Clonar
 
-1. Como `debug.keystore` fica fora do Git (`.gitignore`), gere-o a partir do arquivo `debug.keystore.base64` incluído no repositório antes de compilar:
+1. Caso não exista `debug.keystore` na raiz (ele fica fora do Git via `.gitignore`), gere-o a partir de `debug.keystore.base64` ou com `keytool`:
    ```bash
-   base64 -d debug.keystore.base64 > debug.keystore
+   base64 -d debug.keystore.base64 > debug.keystore || keytool -genkeypair -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
    ```
-   *(No Windows PowerShell: `[Convert]::FromBase64String((Get-Content debug.keystore.base64 -Raw)) | Set-Content debug.keystore -AsByteStream`)*
 2. Compile o APK de debug e execute os testes automatizados:
    ```bash
    ./gradlew assembleDebug
