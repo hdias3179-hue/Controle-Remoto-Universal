@@ -1,0 +1,6 @@
+{
+  "name": "Universal Remote",
+  "description": "Smart TV universal remote control over Wi-Fi and Infrared with brand-specific protocol support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
