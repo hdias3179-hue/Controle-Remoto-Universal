@@ -160,4 +160,56 @@ class TvProtocolAndDiscoveryTest {
         }
         assertEquals("WatchTV", PhilipsJointSpaceAdapter.mapKey(RemoteCommand.INPUT_TV))
     }
+
+    @Test
+    fun `android tv v2 builds and persists software PKCS12 X509 client SSLContext cleanly`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val device = com.example.model.TvDevice(
+            id = "test_tv",
+            name = "Smart TV",
+            brand = TvBrand.GOOGLE_TV,
+            modelName = "Google TV",
+            ipAddress = "192.168.18.98",
+            port = 6466,
+            protocolType = TvProtocolType.ANDROID_TV_V2,
+        )
+        val adapter = AndroidTvRemoteV2Adapter(device, context) {}
+        val sslContext = adapter.createClientCertSslContext()
+        assertNotNull(sslContext)
+        val p12File = java.io.File(context.filesDir, "android_tv_v2_client.p12")
+        assertTrue(p12File.exists() && p12File.length() > 0L)
+    }
+
+    @Test
+    fun `android tv v2 pairing status parser reads status varint cleanly`() {
+        val okPayload = AndroidTvRemoteV2Adapter.encodePairingSecret(byteArrayOf(1, 2, 3))
+        assertEquals(200, AndroidTvRemoteV2Adapter.parsePairingStatus(okPayload))
+        assertEquals(null, AndroidTvRemoteV2Adapter.parsePairingStatus(byteArrayOf()))
+    }
+
+    @Test
+    fun `mdns display info extracts fn and md and strips trailing uuid hash`() {
+        val (nameFromFn, modelFromMd) = TvDiscoveryManager.extractMdnsDisplayInfo(
+            serviceName = "SMART-TV-eb2125e45c6a259440c935e36c29dff9",
+            attributes = mapOf(
+                "fn" to "TV da Sala".toByteArray(Charsets.UTF_8),
+                "md" to "OLED 4K".toByteArray(Charsets.UTF_8),
+            )
+        )
+        assertEquals("TV da Sala", nameFromFn)
+        assertEquals("OLED 4K", modelFromMd)
+
+        val (cleanedFallback, _) = TvDiscoveryManager.extractMdnsDisplayInfo(
+            serviceName = "Smart-TV-Pro-7a392cfb27bf8b5f2ab137fa4346ad93",
+            attributes = emptyMap()
+        )
+        assertEquals("Smart TV Pro", cleanedFallback)
+    }
+
+    @Test
+    fun `selectBestIpAddress prioritizes IPv4 over IPv6`() {
+        val ipv6 = java.net.InetAddress.getByName("2804:248:fc8a:4600:10ee:e163:c36f:3496")
+        val ipv4 = java.net.InetAddress.getByName("192.168.18.98")
+        assertEquals("192.168.18.98", TvDiscoveryManager.selectBestIpAddress(listOf(ipv6, ipv4)))
+    }
 }

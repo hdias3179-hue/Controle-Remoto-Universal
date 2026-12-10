@@ -125,7 +125,7 @@ class RemoteSessionController private constructor(private val appContext: Contex
         } ?: return null
 
         if (targetDevice.protocolType == TvProtocolType.INFRARED) return null
-        val adapter = TvProtocolFactory.create(targetDevice) {}
+        val adapter = TvProtocolFactory.create(targetDevice, appContext) {}
         val cred = repository.getDecryptedCredential(targetDevice.id)
         val result = attachAdapter(targetDevice, adapter, cred)
         return if (result.state == ConnectionState.CONNECTED) adapter else null

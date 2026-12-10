@@ -340,7 +340,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun connectToSavedTv(device: TvDevice, onConnectedNavigate: (() -> Unit)? = null) {
         viewModelScope.launch {
-            val adapter = TvProtocolFactory.create(device) { msg ->
+            val adapter = TvProtocolFactory.create(device, getApplication()) { msg ->
                 addLog(LogLevel.INFO, device.brand.displayName, msg)
             }
             val savedCred = repository.getDecryptedCredential(device.id)
@@ -586,7 +586,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun checkTvConnection(device: TvDevice, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val adapter = TvProtocolFactory.create(device) { msg -> addLog(LogLevel.INFO, "Probe", msg) }
+            val adapter = TvProtocolFactory.create(device, getApplication()) { msg -> addLog(LogLevel.INFO, "Probe", msg) }
             val reachable = adapter.checkReachable()
             addLog(LogLevel.INFO, "Probe", "${device.name} (${device.ipAddress}:${device.port}) reachable=$reachable")
             onResult(reachable)

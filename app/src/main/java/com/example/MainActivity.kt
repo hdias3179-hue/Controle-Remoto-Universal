@@ -118,6 +118,7 @@ fun UniversalRemoteApp(
 
                 Scaffold(
                     containerColor = Color.Transparent,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
                     contentWindowInsets = WindowInsets.statusBars,
                     snackbarHost = {
                         SnackbarHost(

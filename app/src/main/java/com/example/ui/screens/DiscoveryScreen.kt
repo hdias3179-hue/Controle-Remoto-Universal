@@ -132,11 +132,16 @@ fun DiscoveryScreen(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("discovery_back_button")) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = strings.btnBack)
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = strings.btnBack,
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
                     }
                     Text(
                         text = strings.searchTvs,
                         style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
                     )
                 }
                 IconButton(
@@ -144,7 +149,11 @@ fun DiscoveryScreen(
                     enabled = !uiState.isSearching,
                     modifier = Modifier.testTag("discovery_refresh_button"),
                 ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = strings.searchTvs)
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = strings.searchTvs,
+                        tint = MaterialTheme.colorScheme.onBackground,
+                    )
                 }
             }
         }

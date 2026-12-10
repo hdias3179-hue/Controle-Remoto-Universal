@@ -1,5 +1,6 @@
 package com.example.data.protocol
 
+import android.content.Context
 import com.example.model.ConnectionState
 import com.example.model.ProtocolCapabilities
 import com.example.model.RemoteCommand
@@ -11,12 +12,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object TvProtocolFactory {
-    fun create(device: TvDevice, onLog: (String) -> Unit): TvProtocolAdapter {
+    fun create(
+        device: TvDevice,
+        context: Context? = null,
+        onLog: (String) -> Unit,
+    ): TvProtocolAdapter {
         return when (device.protocolType) {
             TvProtocolType.SAMSUNG_WS -> SamsungTvAdapter(device, onLog)
             TvProtocolType.LG_WEBOS -> LgWebOsAdapter(device, onLog)
             TvProtocolType.ROKU_ECP -> RokuEcpAdapter(device, onLog)
-            TvProtocolType.ANDROID_TV_V2 -> AndroidTvRemoteV2Adapter(device, onLog)
+            TvProtocolType.ANDROID_TV_V2 -> AndroidTvRemoteV2Adapter(device, context, onLog)
             TvProtocolType.SONY_BRAVIA -> SonyBraviaAdapter(device, onLog)
             TvProtocolType.PHILIPS_JOINTSPACE -> PhilipsJointSpaceAdapter(device, onLog)
             TvProtocolType.HISENSE_VIDAA -> HisenseVidaaAdapter(device, onLog)

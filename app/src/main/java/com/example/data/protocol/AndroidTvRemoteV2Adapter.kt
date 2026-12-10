@@ -1,31 +1,44 @@
 package com.example.data.protocol
 
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import android.content.Context
 import com.example.model.ConnectionState
 import com.example.model.ProtocolCapabilities
 import com.example.model.RemoteCommand
 import com.example.model.TvAppShortcut
 import com.example.model.TvDevice
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.math.BigInteger
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
+import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
-import javax.security.auth.x500.X500Principal
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,11 +47,13 @@ import kotlinx.coroutines.withContext
 
 /**
  * Android TV / Google TV Remote Protocol v2 (TLS over ports 6467 Pairing & 6466 Control).
- * Implements length-prefixed Protobuf wire framing, AndroidKeyStore TLS client certificate,
+ * Implements length-prefixed Protobuf wire framing, persisted software PKCS12 RSA-2048
+ * client certificate (avoiding AndroidKeyStore Conscrypt RSA-PSS/digest HAL errors),
  * 6-character hex PIN secret verification, and RemoteKeyInject / RemoteAppLinkLaunch.
  */
 class AndroidTvRemoteV2Adapter(
     override val device: TvDevice,
+    private val context: Context? = null,
     private val onLog: (String) -> Unit,
 ) : TvProtocolAdapter {
 
@@ -66,7 +81,7 @@ class AndroidTvRemoteV2Adapter(
     private var clientCertificate: X509Certificate? = null
 
     override suspend fun connect(savedCredential: String): ProtocolConnectionEvent = withContext(Dispatchers.IO) {
-        _state.value = ProtocolConnectionEvent(ConnectionState.CONNECTING, "Android TV Remote v2 TLS...")
+        _state.value = ProtocolConnectionEvent(ConnectionState.CONNECTING, "Conectando via Android TV Remote v2...")
 
         // 1. Attempt control channel directly on port 6466 if already paired (client cert trusted by TV)
         if (savedCredential == "paired") {
@@ -75,13 +90,17 @@ class AndroidTvRemoteV2Adapter(
                 _state.value = ctrlResult
                 return@withContext ctrlResult
             }
+            onLog("AndroidTV control reconnect skipped (${ctrlResult.detail}); starting pairing on 6467")
         }
 
         // 2. Initiate pairing handshake on port 6467
         try {
             val sslContext = createClientCertSslContext()
-            val socket = sslContext.socketFactory.createSocket() as SSLSocket
-            socket.connect(InetSocketAddress(device.ipAddress, PAIRING_PORT), 4000)
+            val socket = (sslContext.socketFactory.createSocket() as SSLSocket).apply {
+                soTimeout = SOCKET_TIMEOUT_MS
+                useClientMode = true
+            }
+            socket.connect(InetSocketAddress(device.ipAddress, PAIRING_PORT), CONNECT_TIMEOUT_MS)
             socket.startHandshake()
             pairingSocket = socket
             serverCertificate = socket.session.peerCertificates.firstOrNull() as? X509Certificate
@@ -92,30 +111,45 @@ class AndroidTvRemoteV2Adapter(
             // Send PairingRequest (service_name="androidtvremote2", client_name="Universal Remote")
             writeFrame(out, encodePairingRequest("androidtvremote2", "Universal Remote"))
             val requestAck = readFrame(input)
-            onLog("AndroidTV pairing ack: ${requestAck.size} bytes")
+            val reqStatus = parsePairingStatus(requestAck)
+            onLog("AndroidTV pairing ack: ${requestAck.size} bytes, status=$reqStatus")
+            if (reqStatus != null && reqStatus != STATUS_OK) {
+                throw IllegalStateException("TV recusou solicitação de pareamento (código $reqStatus)")
+            }
 
             // Send PairingOption (ENCODING_TYPE_HEXADECIMAL = 3, symbol_length = 6, role = INPUT = 1)
             writeFrame(out, encodePairingOption())
             val optionAck = readFrame(input)
-            onLog("AndroidTV option ack: ${optionAck.size} bytes")
+            val optStatus = parsePairingStatus(optionAck)
+            onLog("AndroidTV option ack: ${optionAck.size} bytes, status=$optStatus")
+            if (optStatus != null && optStatus != STATUS_OK) {
+                throw IllegalStateException("TV recusou opções de pareamento (código $optStatus)")
+            }
 
             // Send PairingConfiguration (role = INPUT = 1)
             writeFrame(out, encodePairingConfiguration())
             val configAck = readFrame(input)
-            onLog("AndroidTV config ack: ${configAck.size} bytes")
+            val cfgStatus = parsePairingStatus(configAck)
+            onLog("AndroidTV config ack: ${configAck.size} bytes, status=$cfgStatus")
+            if (cfgStatus != null && cfgStatus != STATUS_OK) {
+                throw IllegalStateException("TV recusou configuração de pareamento (código $cfgStatus)")
+            }
 
             val awaiting = ProtocolConnectionEvent(
                 state = ConnectionState.AWAITING_PAIRING,
-                detail = "Enter the 6-character code shown on your Android/Google TV",
-                pairingPromptHint = "PIN shown on TV screen (e.g. A1B2C3)"
+                detail = "Digite o código de 6 caracteres exibido na tela da TV",
+                pairingPromptHint = "Código exibido na TV (ex: A1B2C3)",
             )
             _state.value = awaiting
             awaiting
         } catch (t: Throwable) {
-            onLog("AndroidTV v2 pairing error: ${t.message}")
+            try { pairingSocket?.close() } catch (_: Throwable) {}
+            pairingSocket = null
+            onLog("AndroidTV v2 pairing error (${device.ipAddress}:$PAIRING_PORT): ${t.javaClass.simpleName}: ${t.message}")
+            val friendlyMessage = formatConnectionError(t, PAIRING_PORT)
             val failed = ProtocolConnectionEvent(
                 state = ConnectionState.FAILED,
-                detail = t.message ?: "Android TV Remote v2 unreachable on port 6467"
+                detail = friendlyMessage,
             )
             _state.value = failed
             failed
@@ -124,20 +158,32 @@ class AndroidTvRemoteV2Adapter(
 
     override suspend fun submitPairingInput(input: String): ProtocolConnectionEvent = withContext(Dispatchers.IO) {
         val pin = input.trim().uppercase()
+        if (!pin.matches(Regex("^[0-9A-F]{4,6}$"))) {
+            return@withContext ProtocolConnectionEvent(
+                ConnectionState.FAILED,
+                "Digite exatamente os caracteres hexadecimais (0-9, A-F) exibidos na TV.",
+            )
+        }
         val socket = pairingSocket
-        if (socket == null || socket.isClosed || pin.length < 4) {
-            return@withContext ProtocolConnectionEvent(ConnectionState.FAILED, "Invalid pairing session or PIN")
+        if (socket == null || socket.isClosed) {
+            return@withContext ProtocolConnectionEvent(
+                ConnectionState.FAILED,
+                "Sessão de pareamento expirada. Toque em Conectar novamente.",
+            )
         }
 
         try {
             val clientPub = clientCertificate?.publicKey as? RSAPublicKey
             val serverPub = serverCertificate?.publicKey as? RSAPublicKey
             if (clientPub == null || serverPub == null) {
-                return@withContext ProtocolConnectionEvent(ConnectionState.FAILED, "Missing RSA certificates for pairing hash")
+                return@withContext ProtocolConnectionEvent(
+                    ConnectionState.FAILED,
+                    "Certificados RSA da TV ou do celular indisponíveis para pareamento.",
+                )
             }
 
             // Per Android TV Remote v2 spec: secret = SHA-256(clientMod + clientExp + serverMod + serverExp + nonceBytes)
-            // First 2 bytes of PIN are decoded as check/nonce bytes in Polo pairing; 6 hex chars = 3 bytes, nonce = last 2 bytes
+            // First byte of 6-hex-char PIN is prefix/check byte; remaining 2 bytes are the Polo nonce.
             val pinBytes = hexToBytes(pin)
             val nonce = if (pinBytes.size >= 3) pinBytes.copyOfRange(1, pinBytes.size) else pinBytes
             val secretHash = computePoloSecret(clientPub, serverPub, nonce)
@@ -146,11 +192,21 @@ class AndroidTvRemoteV2Adapter(
             val dataIn = DataInputStream(socket.inputStream)
             writeFrame(out, encodePairingSecret(secretHash))
             val secretAck = readFrame(dataIn)
-            onLog("AndroidTV secret ack: ${secretAck.size} bytes")
-            socket.close()
+            val secretStatus = parsePairingStatus(secretAck)
+            onLog("AndroidTV secret ack: ${secretAck.size} bytes, status=$secretStatus")
+            try { socket.close() } catch (_: Throwable) {}
             pairingSocket = null
 
-            // Now open control socket on port 6466
+            if (secretAck.isEmpty() || (secretStatus != null && secretStatus != STATUS_OK)) {
+                val failed = ProtocolConnectionEvent(
+                    ConnectionState.FAILED,
+                    "Código PIN incorreto ou recusado pela TV.",
+                )
+                _state.value = failed
+                return@withContext failed
+            }
+
+            // Now open control socket on port 6466 using the same persisted PKCS12 client certificate
             val ctrlResult = openControlChannel()
             if (ctrlResult.state == ConnectionState.CONNECTED) {
                 val paired = ctrlResult.copy(newCredential = "paired")
@@ -161,7 +217,13 @@ class AndroidTvRemoteV2Adapter(
                 ctrlResult
             }
         } catch (t: Throwable) {
-            val failed = ProtocolConnectionEvent(ConnectionState.FAILED, "PIN rejected: ${t.message}")
+            onLog("AndroidTV secret verification error: ${t.javaClass.simpleName}: ${t.message}")
+            try { pairingSocket?.close() } catch (_: Throwable) {}
+            pairingSocket = null
+            val failed = ProtocolConnectionEvent(
+                ConnectionState.FAILED,
+                "Código PIN recusado ou conexão encerrada pela TV.",
+            )
             _state.value = failed
             failed
         }
@@ -169,10 +231,13 @@ class AndroidTvRemoteV2Adapter(
 
     private fun openControlChannel(): ProtocolConnectionEvent {
         return try {
-            controlSocket?.close()
+            try { controlSocket?.close() } catch (_: Throwable) {}
             val sslContext = createClientCertSslContext()
-            val socket = sslContext.socketFactory.createSocket() as SSLSocket
-            socket.connect(InetSocketAddress(device.ipAddress, CONTROL_PORT), 4000)
+            val socket = (sslContext.socketFactory.createSocket() as SSLSocket).apply {
+                soTimeout = SOCKET_TIMEOUT_MS
+                useClientMode = true
+            }
+            socket.connect(InetSocketAddress(device.ipAddress, CONTROL_PORT), CONNECT_TIMEOUT_MS)
             socket.startHandshake()
             controlSocket = socket
 
@@ -184,14 +249,17 @@ class AndroidTvRemoteV2Adapter(
             onLog("AndroidTV RemoteConfigure RX: ${serverCfg.size} bytes")
             writeFrame(out, encodeRemoteConfigure())
 
-            // Read RemoteSetActive & reply with RemoteSetActive(features = 0x1F)
+            // Read RemoteSetActive & reply with RemoteSetActive(features = 622)
             val serverActive = readFrame(dataIn)
             onLog("AndroidTV RemoteSetActive RX: ${serverActive.size} bytes")
             writeFrame(out, encodeRemoteSetActive())
 
-            ProtocolConnectionEvent(ConnectionState.CONNECTED, "Android TV Remote v2 connected")
+            ProtocolConnectionEvent(ConnectionState.CONNECTED, "Android TV Remote v2 conectado")
         } catch (t: Throwable) {
-            ProtocolConnectionEvent(ConnectionState.FAILED, t.message ?: "Control port 6466 failed")
+            try { controlSocket?.close() } catch (_: Throwable) {}
+            controlSocket = null
+            onLog("AndroidTV control port 6466 error: ${t.javaClass.simpleName}: ${t.message}")
+            ProtocolConnectionEvent(ConnectionState.FAILED, formatConnectionError(t, CONTROL_PORT))
         }
     }
 
@@ -223,11 +291,11 @@ class AndroidTvRemoteV2Adapter(
 
         val socket = controlSocket
         if (socket == null || socket.isClosed || _state.value.state != ConnectionState.CONNECTED) {
-            return@withContext CommandResult.Failure("Android TV is not connected")
+            return@withContext CommandResult.Failure("Android TV desconectada")
         }
 
         val keyCode = mapAndroidKeyCode(command)
-            ?: return@withContext CommandResult.Unsupported("Key $command not mapped")
+            ?: return@withContext CommandResult.Unsupported("Tecla $command não mapeada")
 
         return@withContext try {
             val out = DataOutputStream(socket.outputStream)
@@ -235,15 +303,15 @@ class AndroidTvRemoteV2Adapter(
             writeFrame(out, encodeRemoteKeyInject(keyCode, direction = 3))
             CommandResult.Success
         } catch (t: Throwable) {
-            _state.value = ProtocolConnectionEvent(ConnectionState.DISCONNECTED, t.message ?: "Socket closed")
-            CommandResult.Failure(t.message ?: "Android TV send failed")
+            _state.value = ProtocolConnectionEvent(ConnectionState.DISCONNECTED, t.message ?: "Conexão encerrada")
+            CommandResult.Failure("Falha ao enviar comando para a TV")
         }
     }
 
     override suspend fun sendText(text: String): CommandResult = withContext(Dispatchers.IO) {
         val socket = controlSocket
         if (socket == null || socket.isClosed || _state.value.state != ConnectionState.CONNECTED) {
-            return@withContext CommandResult.Failure("Android TV is not connected")
+            return@withContext CommandResult.Failure("Android TV desconectada")
         }
         try {
             val out = DataOutputStream(socket.outputStream)
@@ -251,12 +319,11 @@ class AndroidTvRemoteV2Adapter(
             writeFrame(out, encodeRemoteImeInsert(text))
             CommandResult.Success
         } catch (t: Throwable) {
-            CommandResult.Failure(t.message ?: "IME inject failed")
+            CommandResult.Failure("Falha ao enviar texto para a TV: ${t.message}")
         }
     }
 
     override suspend fun sendTouchpadDelta(dx: Float, dy: Float): CommandResult {
-        // Map major swipe direction to DPAD key inject
         val cmd = when {
             kotlin.math.abs(dx) > kotlin.math.abs(dy) -> if (dx > 0) RemoteCommand.RIGHT else RemoteCommand.LEFT
             else -> if (dy > 0) RemoteCommand.DOWN else RemoteCommand.UP
@@ -269,16 +336,16 @@ class AndroidTvRemoteV2Adapter(
     override suspend fun launchApp(shortcut: TvAppShortcut): CommandResult = withContext(Dispatchers.IO) {
         val socket = controlSocket
         if (socket == null || socket.isClosed || _state.value.state != ConnectionState.CONNECTED) {
-            return@withContext CommandResult.Failure("Android TV is not connected")
+            return@withContext CommandResult.Failure("Android TV desconectada")
         }
         val deepLink = androidTvDeepLinkFor(shortcut)
-            ?: return@withContext CommandResult.Unsupported("No deep-link URI for ${shortcut.name}")
+            ?: return@withContext CommandResult.Unsupported("Sem link direto para ${shortcut.name}")
         try {
             val out = DataOutputStream(socket.outputStream)
             writeFrame(out, encodeAppLinkLaunch(deepLink))
             CommandResult.Success
         } catch (t: Throwable) {
-            CommandResult.Failure(t.message ?: "App launch failed")
+            CommandResult.Failure("Falha ao abrir aplicativo: ${t.message}")
         }
     }
 
@@ -290,31 +357,12 @@ class AndroidTvRemoteV2Adapter(
         TvAppShortcut("spotify", "Spotify", "https://open.spotify.com"),
     )
 
-    private fun createClientCertSslContext(): SSLContext {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (!ks.containsAlias(CLIENT_CERT_ALIAS)) {
-            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
-            val now = Date()
-            val expiry = Date(now.time + 1000L * 60 * 60 * 24 * 3650)
-            val spec = KeyGenParameterSpec.Builder(
-                CLIENT_CERT_ALIAS,
-                KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
-            )
-                .setKeySize(2048)
-                .setDigests(KeyProperties.DIGEST_SHA256)
-                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1)
-                .setCertificateSubject(X500Principal("CN=UniversalRemoteAndroid"))
-                .setCertificateSerialNumber(BigInteger.valueOf(System.currentTimeMillis()))
-                .setCertificateNotBefore(now)
-                .setCertificateNotAfter(expiry)
-                .build()
-            kpg.initialize(spec)
-            kpg.generateKeyPair()
-        }
+    internal fun createClientCertSslContext(): SSLContext {
+        val ks = loadOrCreatePkcs12KeyStore(context)
         clientCertificate = ks.getCertificate(CLIENT_CERT_ALIAS) as? X509Certificate
 
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-        kmf.init(ks, null)
+        kmf.init(ks, P12_PASSWORD)
 
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
@@ -327,10 +375,178 @@ class AndroidTvRemoteV2Adapter(
         }
     }
 
+    private fun formatConnectionError(t: Throwable, port: Int): String {
+        return when (t) {
+            is SocketTimeoutException ->
+                "Tempo esgotado ao conectar em ${device.ipAddress}:$port. Confirme se a TV está ligada na mesma rede Wi-Fi."
+            is ConnectException ->
+                "A TV em ${device.ipAddress} recusou a conexão na porta $port. Verifique se o serviço Android TV Remote está ativo."
+            is EOFException ->
+                "A TV encerrou o pareamento antes da conclusão."
+            is SSLException ->
+                "Falha na comunicação segura TLS com ${device.ipAddress}:$port (${t.localizedMessage ?: "protocolo incompatível"})."
+            is IllegalStateException ->
+                t.message ?: "Erro de pareamento com a TV."
+            else ->
+                t.message ?: "Não foi possível conectar em ${device.ipAddress}:$port"
+        }
+    }
+
     companion object {
         const val CONTROL_PORT = 6466
         const val PAIRING_PORT = 6467
+        private const val CONNECT_TIMEOUT_MS = 4500
+        private const val SOCKET_TIMEOUT_MS = 10_000
+        private const val STATUS_OK = 200
         private const val CLIENT_CERT_ALIAS = "android_tv_remote_v2_client"
+        private const val CLIENT_P12_FILENAME = "android_tv_v2_client.p12"
+        private val P12_PASSWORD = charArrayOf('u', 'r', '_', 'p', '1', '2', '_', '2', '0', '2', '6')
+        private val p12Lock = Any()
+
+        @Volatile
+        private var inMemoryKeyStore: KeyStore? = null
+
+        /**
+         * Loads or creates a software RSA-2048 + X.509v3 PKCS12 KeyStore persisted in app private filesDir.
+         * Software RSA keys support all Conscrypt TLS 1.2 & TLS 1.3 signature algorithms (including RSA-PSS),
+         * avoiding AndroidKeyStore TEE OPENSSL_internal errors during client CertificateVerify.
+         */
+        fun loadOrCreatePkcs12KeyStore(context: Context?): KeyStore = synchronized(p12Lock) {
+            val p12File = context?.let { File(it.filesDir, CLIENT_P12_FILENAME) }
+            if (p12File != null && p12File.exists()) {
+                try {
+                    val existing = KeyStore.getInstance("PKCS12")
+                    FileInputStream(p12File).use { fis ->
+                        existing.load(fis, P12_PASSWORD)
+                    }
+                    if (existing.containsAlias(CLIENT_CERT_ALIAS) &&
+                        existing.getCertificate(CLIENT_CERT_ALIAS) is X509Certificate
+                    ) {
+                        return@synchronized existing
+                    }
+                } catch (_: Throwable) {
+                    p12File.delete()
+                }
+            } else if (p12File == null) {
+                inMemoryKeyStore?.let { return@synchronized it }
+            }
+
+            val kpg = KeyPairGenerator.getInstance("RSA").apply {
+                initialize(2048, SecureRandom())
+            }
+            val keyPair = kpg.generateKeyPair()
+            val cert = generateSelfSignedX509Cert(keyPair, "UniversalRemoteAndroid")
+
+            val ks = KeyStore.getInstance("PKCS12").apply {
+                load(null, P12_PASSWORD)
+                setKeyEntry(CLIENT_CERT_ALIAS, keyPair.private, P12_PASSWORD, arrayOf(cert))
+            }
+
+            if (p12File != null) {
+                FileOutputStream(p12File).use { fos ->
+                    ks.store(fos, P12_PASSWORD)
+                }
+            } else {
+                inMemoryKeyStore = ks
+            }
+            ks
+        }
+
+        /**
+         * Pure-Kotlin RFC 5280 DER encoder for a self-signed X.509 v3 certificate signed with SHA256withRSA.
+         */
+        fun generateSelfSignedX509Cert(keyPair: KeyPair, commonName: String): X509Certificate {
+            val now = System.currentTimeMillis()
+            val notBefore = Date(now - 24L * 60 * 60 * 1000)
+            val notAfter = Date(now + 10L * 365 * 24 * 60 * 60 * 1000)
+
+            val versionV3 = derTag(0xA0, derInteger(BigInteger.valueOf(2)))
+            val serial = derInteger(BigInteger(63, SecureRandom()).abs().add(BigInteger.ONE))
+            val sigAlg = derSha256WithRsaAlgId()
+            val name = derCommonName(commonName)
+            val validity = derSequence(derTime(notBefore), derTime(notAfter))
+            val spki = keyPair.public.encoded
+
+            val tbsCertificate = derSequence(
+                versionV3,
+                serial,
+                sigAlg,
+                name,
+                validity,
+                name,
+                spki,
+            )
+
+            val sigBytes = Signature.getInstance("SHA256withRSA").run {
+                initSign(keyPair.private)
+                update(tbsCertificate)
+                sign()
+            }
+            val sigBitString = derTag(0x03, byteArrayOf(0x00) + sigBytes)
+            val certDer = derSequence(tbsCertificate, sigAlg, sigBitString)
+
+            return CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
+        }
+
+        private fun derSha256WithRsaAlgId(): ByteArray {
+            // OID 1.2.840.113549.1.1.11 (sha256WithRSAEncryption) + NULL
+            val oid = byteArrayOf(
+                0x06, 0x09,
+                0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B,
+            )
+            val asnNull = byteArrayOf(0x05, 0x00)
+            return derSequence(oid, asnNull)
+        }
+
+        private fun derCommonName(cn: String): ByteArray {
+            // OID 2.5.4.3 (commonName)
+            val oid = byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03)
+            val utf8 = derTag(0x0C, cn.toByteArray(Charsets.UTF_8))
+            return derSequence(derTag(0x31, derSequence(oid, utf8)))
+        }
+
+        private fun derTime(date: Date): ByteArray {
+            val utc = TimeZone.getTimeZone("UTC")
+            val cal = Calendar.getInstance(utc).apply { time = date }
+            val year = cal.get(Calendar.YEAR)
+            return if (year in 1950..2049) {
+                val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+                derTag(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+            } else {
+                val fmt = SimpleDateFormat("yyyyMMddHHmmss'Z'", Locale.US).apply { timeZone = utc }
+                derTag(0x18, fmt.format(date).toByteArray(Charsets.US_ASCII))
+            }
+        }
+
+        private fun derInteger(value: BigInteger): ByteArray = derTag(0x02, value.toByteArray())
+
+        private fun derSequence(vararg elements: ByteArray): ByteArray {
+            val body = ByteArrayOutputStream().apply {
+                for (el in elements) write(el)
+            }.toByteArray()
+            return derTag(0x30, body)
+        }
+
+        private fun derTag(tag: Int, content: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(tag)
+            val len = content.size
+            if (len < 128) {
+                out.write(len)
+            } else {
+                val lenBytes = mutableListOf<Byte>()
+                var rem = len
+                while (rem > 0) {
+                    lenBytes.add(0, (rem and 0xFF).toByte())
+                    rem = rem ushr 8
+                }
+                out.write(0x80 or lenBytes.size)
+                for (b in lenBytes) out.write(b.toInt() and 0xFF)
+            }
+            out.write(content)
+            return out.toByteArray()
+        }
 
         fun androidTvDeepLinkFor(shortcut: TvAppShortcut): String? = when (shortcut.id) {
             "netflix" -> "https://www.netflix.com"
@@ -373,6 +589,53 @@ class AndroidTvRemoteV2Adapter(
             RemoteCommand.ENTER -> 66       // KEYCODE_ENTER
         }
 
+        /**
+         * Parses field 2 (status varint) from an Android TV Remote v2 PairingMessage protobuf payload.
+         */
+        fun parsePairingStatus(payload: ByteArray): Int? {
+            if (payload.isEmpty()) return null
+            var idx = 0
+            fun readVarint(): Int? {
+                var result = 0
+                var shift = 0
+                while (idx < payload.size) {
+                    val b = payload[idx++].toInt() and 0xFF
+                    result = result or ((b and 0x7F) shl shift)
+                    if ((b and 0x80) == 0) return result
+                    shift += 7
+                    if (shift > 35) return null
+                }
+                return null
+            }
+
+            while (idx < payload.size) {
+                val tag = readVarint() ?: return null
+                val fieldNum = tag ushr 3
+                val wireType = tag and 0x07
+                when (wireType) {
+                    0 -> {
+                        val value = readVarint() ?: return null
+                        if (fieldNum == 2) return value
+                    }
+                    2 -> {
+                        val len = readVarint() ?: return null
+                        if (len < 0 || idx + len > payload.size) return null
+                        idx += len
+                    }
+                    1 -> {
+                        if (idx + 8 > payload.size) return null
+                        idx += 8
+                    }
+                    5 -> {
+                        if (idx + 4 > payload.size) return null
+                        idx += 4
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
         // --- Minimal Protobuf Wire Encoder for Android TV Remote v2 ---
 
         private fun writeVarint(out: ByteArrayOutputStream, value: Int) {
@@ -406,7 +669,7 @@ class AndroidTvRemoteV2Adapter(
             }.toByteArray()
             return ByteArrayOutputStream().apply {
                 fieldVarint(this, 1, 2) // protocol_version = 2
-                fieldVarint(this, 2, 200) // status = OK
+                fieldVarint(this, 2, STATUS_OK) // status = OK
                 fieldBytes(this, 10, req) // pairing_request
             }.toByteArray()
         }
@@ -422,7 +685,7 @@ class AndroidTvRemoteV2Adapter(
             }.toByteArray()
             return ByteArrayOutputStream().apply {
                 fieldVarint(this, 1, 2)
-                fieldVarint(this, 2, 200)
+                fieldVarint(this, 2, STATUS_OK)
                 fieldBytes(this, 20, opt)
             }.toByteArray()
         }
@@ -438,7 +701,7 @@ class AndroidTvRemoteV2Adapter(
             }.toByteArray()
             return ByteArrayOutputStream().apply {
                 fieldVarint(this, 1, 2)
-                fieldVarint(this, 2, 200)
+                fieldVarint(this, 2, STATUS_OK)
                 fieldBytes(this, 30, cfg)
             }.toByteArray()
         }
@@ -449,7 +712,7 @@ class AndroidTvRemoteV2Adapter(
             }.toByteArray()
             return ByteArrayOutputStream().apply {
                 fieldVarint(this, 1, 2)
-                fieldVarint(this, 2, 200)
+                fieldVarint(this, 2, STATUS_OK)
                 fieldBytes(this, 40, msg)
             }.toByteArray()
         }
